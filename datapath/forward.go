@@ -15,30 +15,13 @@ import (
 )
 
 const (
-	// maxInFlightTCP bounds half-open connections the forwarder will track.
-	// Tethered clients are few; this exists to cap memory under a SYN flood
-	// from a misbehaving client, not to shape normal traffic.
 	maxInFlightTCP = 512
-
-	// rcvWnd of 0 lets netstack pick its default receive window.
-	defaultRcvWnd = 0
-
-	// dialTimeout bounds how long a client waits for an unreachable host.
-	dialTimeout = 10 * time.Second
-
-	// udpFlowTimeout closes an idle UDP association. DNS exchanges finish in
-	// milliseconds; QUIC keeps its own keepalives well inside this.
+	defaultRcvWnd  = 0
+	dialTimeout    = 10 * time.Second
 	udpFlowTimeout = 60 * time.Second
-
-	// A small TCP buffer keeps shaping smooth while avoiding excessive wakeups.
 	tcpCopyBufferSize = 32 * 1024
 )
 
-// installForwarders routes inbound flows to userspace handlers.
-//
-// Without these the stack silently drops every packet: nothing is listening on
-// the addresses tethered clients dial, because those addresses belong to hosts
-// out on the internet rather than to this stack.
 func installForwarders(netStack *stack.Stack, dialer *net.Dialer, traffic *TrafficManager) {
 	tcpForwarder := tcp.NewForwarder(netStack, defaultRcvWnd, maxInFlightTCP,
 		func(request *tcp.ForwarderRequest) { forwardTCP(request, dialer, traffic) })
@@ -49,17 +32,15 @@ func installForwarders(netStack *stack.Stack, dialer *net.Dialer, traffic *Traff
 	netStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 }
 
-// forwardTCP proxies one client connection to its intended destination.
-//
-// The upstream socket is dialed before the client endpoint is created, so a
-// refused or unreachable destination sends the client a RST rather than
-// completing a handshake that then dies.
 func forwardTCP(request *tcp.ForwarderRequest, dialer *net.Dialer, traffic *TrafficManager) {
 	id := request.ID()
 	clientIP := sourceOf(id)
 
-	if id.LocalPort == 80 && traffic != nil &&
-		(traffic.portalRequiredFor(clientIP) || addressString(id.LocalAddress) == "192.0.2.1") {
+	unauthorized := traffic != nil && traffic.portalRequiredFor(clientIP)
+	isPortalHost := addressString(id.LocalAddress) == "192.0.2.1"
+
+	// Intercepte HTTP (port 80) pour afficher le portail, même forcé via 192.0.2.1
+	if id.LocalPort == 80 && traffic != nil && (unauthorized || isPortalHost) {
 		var queue waiter.Queue
 		endpoint, tcpipErr := request.CreateEndpoint(&queue)
 		if tcpipErr != nil {
@@ -70,6 +51,13 @@ func forwardTCP(request *tcp.ForwarderRequest, dialer *net.Dialer, traffic *Traf
 
 		client := gonet.NewTCPConn(&queue, endpoint)
 		go traffic.servePortal(client, clientIP)
+		return
+	}
+
+	// Client non autorisé : on coupe immédiatement HTTPS/autres ports (RST)
+	// pour forcer Android/iOS à basculer sur la sonde HTTP port 80.
+	if unauthorized {
+		request.Complete(true)
 		return
 	}
 
@@ -92,13 +80,16 @@ func forwardTCP(request *tcp.ForwarderRequest, dialer *net.Dialer, traffic *Traf
 	go relay(client, upstream, clientIP, traffic)
 }
 
-// forwardUDP proxies one client datagram flow to its destination.
-//
-// Returning false leaves the request unhandled, which makes the stack send the
-// client an ICMP port unreachable — the right answer when the destination
-// could not be reached, and better than dropping the datagram silently.
 func forwardUDP(request *udp.ForwarderRequest, dialer *net.Dialer, traffic *TrafficManager) bool {
 	id := request.ID()
+	clientIP := sourceOf(id)
+	bypassPortal := id.LocalPort == 53 // DNS normal reste autorisé
+	unauthorized := traffic != nil && traffic.portalRequiredFor(clientIP)
+
+	// Bloque QUIC (UDP 443) et DNS privé (UDP 853) tant que le client n'est pas autorisé
+	if unauthorized && !bypassPortal {
+		return false
+	}
 
 	upstream, err := dialer.Dial("udp", destinationOf(id))
 	if err != nil {
@@ -113,12 +104,10 @@ func forwardUDP(request *udp.ForwarderRequest, dialer *net.Dialer, traffic *Traf
 	}
 
 	client := gonet.NewUDPConn(&queue, endpoint)
-	bypassPortal := id.LocalPort == 53
-	go relayDatagrams(client, upstream, sourceOf(id), traffic, bypassPortal)
+	go relayDatagrams(client, upstream, clientIP, traffic, bypassPortal)
 	return true
 }
 
-// relay copies bytes both ways until either side finishes, then closes both.
 func relay(client, upstream net.Conn, clientIP string, traffic *TrafficManager) {
 	defer client.Close()
 	defer upstream.Close()
@@ -137,8 +126,6 @@ func relay(client, upstream net.Conn, clientIP string, traffic *TrafficManager) 
 	<-done
 }
 
-// copyStreamManaged copies a TCP stream while applying global/client rate limits
-// and accounting quota usage after successful writes.
 func copyStreamManaged(
 	dst, src net.Conn,
 	clientIP string,
@@ -168,7 +155,6 @@ func copyStreamManaged(
 	}
 }
 
-// relayDatagrams copies UDP datagrams both ways until the flow goes idle.
 func relayDatagrams(
 	client, upstream net.Conn,
 	clientIP string,
@@ -192,8 +178,6 @@ func relayDatagrams(
 	<-done
 }
 
-// copyDatagramsManaged preserves datagram boundaries and applies shaping/quota
-// accounting to UDP just like TCP.
 func copyDatagramsManaged(
 	dst, src net.Conn,
 	clientIP string,
@@ -234,13 +218,8 @@ func copyDatagramsManaged(
 	}
 }
 
-// maxDatagramSize is large enough for any UDP payload a client can send.
 const maxDatagramSize = 65535
 
-// destinationOf renders the address a flow was actually addressed to.
-//
-// LocalAddress is the destination from the stack's perspective: the client
-// dialed it, and this stack received it only because the NIC is promiscuous.
 func destinationOf(id stack.TransportEndpointID) string {
 	return net.JoinHostPort(
 		addressString(id.LocalAddress),
@@ -253,5 +232,9 @@ func sourceOf(id stack.TransportEndpointID) string {
 }
 
 func addressString(address tcpip.Address) string {
-	return net.IP(address.AsSlice()).String()
+	ip := net.IP(address.AsSlice())
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.String()
 }
